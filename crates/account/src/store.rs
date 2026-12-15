@@ -27,10 +27,13 @@ struct AccountInfo {
   profile: ProfileInfo,
 }
 
+#[derive(Clone)]
 pub struct LaunchInfo {
   pub id: String,
   pub name: String,
   pub access_token: String,
+  /// Set when the refresh failed and the token has expired, servers will reject it
+  pub refresh_error: Option<String>,
 }
 
 impl AccountStore {
@@ -57,14 +60,12 @@ impl AccountStore {
       .collect()
   }
 
-  async fn refresh_token(&mut self, id: &str) -> Result<()> {
+  async fn refresh_token(&mut self, id: &str, force: bool) -> Result<()> {
     debug!("Refreshing mc token for {id}");
-    if let Some(Some(account)) = self.accounts.get_mut(id) {
-      if let Some(auth) = refresh_mc_token(&self.client, account.auth.clone()).await? {
-        account.auth = auth;
-      } else {
-        self.accounts.insert(id.to_string(), None);
-      };
+    if let Some(Some(account)) = self.accounts.get_mut(id)
+      && !refresh_mc_token(&self.client, &mut account.auth, force).await?
+    {
+      self.accounts.insert(id.to_string(), None);
     }
 
     Ok(())
@@ -99,17 +100,33 @@ impl AccountStore {
     res
   }
 
-  pub async fn refresh_all(&mut self) -> Result<()> {
+  /// Refreshes every account (all tokens with `force`), the first error is returned after
+  /// saving what did work
+  pub async fn refresh_all(&mut self, force: bool) -> Result<()> {
     let keys: Vec<String> = self.accounts.keys().cloned().collect();
 
+    let mut res = Ok(());
     for id in &keys {
-      //ignore result to prevent inconsistent saved data
-      let _ = self.refresh_token(id).await.log_err();
-      let _ = self.refresh_profile(id).await.log_err();
+      let account = self.refresh_one(id, force).await;
+      res = res.and(account);
     }
 
     self.save()?;
-    Ok(())
+    res
+  }
+
+  /// Renews every token of `id` and reloads its profile
+  pub async fn refresh_account(&mut self, id: &str) -> Result<()> {
+    let res = self.refresh_one(id, true).await;
+    self.save()?;
+    res
+  }
+
+  async fn refresh_one(&mut self, id: &str, force: bool) -> Result<()> {
+    // the profile is loaded even when the token refresh failed, the old token may still work
+    let token = self.refresh_token(id, force).await.log_err();
+    let profile = self.refresh_profile(id).await.log_err();
+    token.and(profile)
   }
 
   pub fn active(&self) -> &str {
@@ -133,8 +150,13 @@ impl AccountStore {
         id: a.profile.id.clone(),
         name: a.profile.name.clone(),
         access_token: a.auth.mc_token.clone(),
+        refresh_error: None,
       })
     })
+  }
+
+  pub fn mc_token_expired(&self, id: &str) -> bool {
+    matches!(self.accounts.get(id), Some(Some(a)) if a.auth.mc_token_expired())
   }
 
   pub fn set_active(&mut self, id: String) -> Result<()> {
@@ -161,9 +183,11 @@ impl AccountStore {
     })
   }
 
+  /// Refreshes the expired tokens of `id`, the renewed ones are saved even when a later step fails
   pub async fn refresh_auth(&mut self, id: &str) -> Result<()> {
-    self.refresh_token(id).await?;
-    self.save()
+    let res = self.refresh_token(id, false).await;
+    self.save()?;
+    res
   }
 
   pub fn update_profile(&mut self, profile: ProfileInfo) -> Result<()> {
@@ -350,7 +374,7 @@ mod tests {
       .add_account(auth_info([false; 4]), with_id("dead", "D"))
       .unwrap();
 
-    rt::block_on(store.refresh_all()).unwrap();
+    rt::block_on(store.refresh_all(false)).unwrap();
     let list = AccountStore::new().unwrap().list_profiles();
     assert!(list["dead"].is_none(), "login expired");
     // the profile endpoint answers with its own id, the stored key stays
@@ -384,11 +408,56 @@ mod tests {
       .add_account(auth_info([false, false, false, true]), with_id("b", "B"))
       .unwrap();
 
-    rt::block_on(store.refresh_all()).unwrap();
+    assert!(rt::block_on(store.refresh_all(false)).is_err());
     let list = store.list_profiles();
     assert_eq!(list["a"].as_ref().unwrap().name, "A");
     assert_eq!(list["b"].as_ref().unwrap().name, "B");
     assert_eq!(store.mc_token("b").unwrap(), "old-mc");
+  }
+
+  #[test]
+  fn refresh_auth_saves_the_renewed_tokens_when_mc_fails() {
+    init_dirs();
+    let server = FakeServer::start();
+    token_routes(&server);
+    server.route(
+      "POST",
+      "/api.minecraftservices.com/authentication/login_with_xbox",
+      504,
+      "",
+    );
+    let mut store = AccountStore::new().unwrap();
+    store
+      .add_account(auth_info([false; 4]), with_id("a", "A"))
+      .unwrap();
+    assert!(rt::block_on(store.refresh_auth("a")).is_err());
+    assert!(store.mc_token_expired("a"));
+
+    let json: serde_json::Value = proton_store::store().get_or_default("accounts").unwrap();
+    assert_eq!(json["a"]["auth"]["ms_refresh_token"], "r2");
+    assert_eq!(json["a"]["auth"]["xbox_security_token"], "xsts");
+  }
+
+  #[test]
+  fn refresh_account_renews_valid_tokens() {
+    init_dirs();
+    let server = FakeServer::start();
+    token_routes(&server);
+    server.route(
+      "GET",
+      "/api.minecraftservices.com/minecraft/profile",
+      200,
+      profile_json("New"),
+    );
+    let mut store = AccountStore::new().unwrap();
+    store
+      .add_account(auth_info([true; 4]), with_id("a", "A"))
+      .unwrap();
+    rt::block_on(store.refresh_account("a")).unwrap();
+    assert_eq!(hit(&server.calls()).len(), 5);
+    let saved = AccountStore::new().unwrap();
+    assert_eq!(saved.mc_token("a").unwrap(), "mc");
+    assert_eq!(saved.list_profiles()["a"].as_ref().unwrap().name, "New");
   }
 
   #[test]

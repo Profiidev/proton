@@ -4,7 +4,9 @@ use gpui_kit::{
   App,
   component::{WindowExt, notification::Notification},
 };
-use proton_account::AccountsExt;
+use proton_account::{AccountsExt, store::LaunchInfo as AccountLaunchInfo};
+use proton_components::widgets::form::open_destroy_dialog;
+use proton_config::OfflineExt;
 use proton_profiles::{ProfilesExt, config::QuickPlayInfo, store::LaunchInfo};
 use serde::{Deserialize, Serialize};
 
@@ -69,12 +71,57 @@ pub fn launch_request(request: LaunchRequest, cx: &mut App) {
         return;
       }
     };
-    let auth = LaunchInfo {
-      id: auth.id,
-      name: auth.name,
-      access_token: auth.access_token,
+    cx.update(|cx| launch_with(auth, profile, quick_play, cx));
+  })
+  .detach();
+}
+
+/// Starts the game, after asking first when the token could not be refreshed. Offline it starts
+/// right away: singleplayer works without a valid token.
+fn launch_with(
+  auth: AccountLaunchInfo,
+  profile: String,
+  quick_play: Option<QuickPlayInfo>,
+  cx: &mut App,
+) {
+  let Some(err) = auth
+    .refresh_error
+    .clone()
+    .filter(|_| !cx.offline().is_offline(cx))
+  else {
+    return start(auth, profile, quick_play, cx);
+  };
+  // deferred like `toast`, the window may be mid-update
+  cx.defer(move |cx| {
+    let Some(window) = cx.windows().into_iter().next() else {
+      return;
     };
-    let task = cx.update(|cx| cx.profiles().launch(cx, profile, quick_play, auth));
+    let _ = window.update(cx, |_, window, cx| {
+      open_destroy_dialog(
+        window,
+        cx,
+        "Login refresh failed",
+        format!("{err}. The saved token has expired, online servers will reject it."),
+        "Launch anyway",
+        move |_, cx| start(auth.clone(), profile.clone(), quick_play.clone(), cx),
+      )
+    });
+  });
+}
+
+fn start(
+  auth: AccountLaunchInfo,
+  profile: String,
+  quick_play: Option<QuickPlayInfo>,
+  cx: &mut App,
+) {
+  let auth = LaunchInfo {
+    id: auth.id,
+    name: auth.name,
+    access_token: auth.access_token,
+  };
+  let task = cx.profiles().launch(cx, profile, quick_play, auth);
+  cx.spawn(async move |cx| {
     if let Err(e) = task.await {
       cx.update(|cx| toast_error("Failed to launch", &e, cx));
     }
@@ -84,6 +131,7 @@ pub fn launch_request(request: LaunchRequest, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
+  use gpui_kit::test::TestWindowExt;
   use gpui_kit::{self as gpui, AnyWindowHandle, AppContext, IntoElement, TestAppContext, div};
   use proton_components::test_view;
 
@@ -154,6 +202,59 @@ mod tests {
     });
     assert!(cx.update(|cx| cx.profiles().instances.read(cx).is_empty()));
     assert_eq!(toasts(cx, handle), 1);
+  }
+
+  fn stale_auth() -> AccountLaunchInfo {
+    AccountLaunchInfo {
+      id: "id".into(),
+      name: "Steve".into(),
+      access_token: "old".into(),
+      refresh_error: Some("504 Gateway Timeout".into()),
+    }
+  }
+
+  #[gpui::test]
+  fn launch_with_an_expired_token_asks_first(cx: &mut TestAppContext) {
+    let handle = open(cx);
+    cx.update(|cx| launch_with(stale_auth(), "missing".into(), None, cx));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+      window.render_frame(cx);
+      assert!(window.has_active_dialog(cx));
+      window.within("dialog").click("ok", cx);
+    })
+    .unwrap();
+    // "Launch anyway" starts it, the missing profile fails with a toast
+    poll(cx, |cx| {
+      cx.windows()[0]
+        .update(cx, |_, w, cx| w.notifications(cx).len())
+        .unwrap()
+        == 1
+    });
+  }
+
+  #[gpui::test]
+  fn launch_with_an_expired_token_offline_starts_right_away(cx: &mut TestAppContext) {
+    let handle = open(cx);
+    cx.update(|cx| {
+      let offline = cx.offline().offline.clone();
+      offline.update(cx, |o, cx| {
+        *o = true;
+        cx.notify();
+      });
+      launch_with(stale_auth(), "missing".into(), None, cx)
+    });
+    poll(cx, |cx| {
+      cx.windows()[0]
+        .update(cx, |_, w, cx| w.notifications(cx).len())
+        .unwrap()
+        == 1
+    });
+    cx.update_window(handle, |_, window, cx| {
+      window.render_frame(cx);
+      assert!(!window.has_active_dialog(cx));
+    })
+    .unwrap();
   }
 
   #[gpui::test]

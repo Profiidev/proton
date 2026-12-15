@@ -21,6 +21,8 @@ use proton_utils::{CLIENT_ID, http};
 const REDIRECT_URI: &str = "http://localhost:51701";
 const REDIRECT_PORT: u16 = 51701;
 const LOGIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+const MC_RETRY_DELAY: std::time::Duration =
+  std::time::Duration::from_secs(if cfg!(test) { 0 } else { 2 });
 const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 const SCOPE: &str = "XboxLive.signin offline_access";
@@ -87,16 +89,22 @@ pub async fn get_minecraft_token(
   user_hash: &str,
   xbox_security_token: &str,
 ) -> Result<Token> {
-  debug!("Sending mc token request");
-  let res = client
-    .post(&*http::url(MC_TOKEN_URL))
-    .json(&MCTokenReq {
-      identity_token: format!("XBL3.0 x={user_hash};{xbox_security_token}"),
-    })
-    .send()
-    .await?
-    .error_for_status()?;
+  let req = MCTokenReq {
+    identity_token: format!("XBL3.0 x={user_hash};{xbox_security_token}"),
+  };
+  let send = || {
+    debug!("Sending mc token request");
+    client.post(&*http::url(MC_TOKEN_URL)).json(&req).send()
+  };
+  let mut res = send().await?;
   debug!("Got response with code: {}", res.status());
+  // the mc auth service often answers 502-504 for a moment
+  if res.status().is_server_error() {
+    tokio::time::sleep(MC_RETRY_DELAY).await;
+    res = send().await?;
+    debug!("Got response with code: {}", res.status());
+  }
+  let res = res.error_for_status()?;
 
   let res: MCTokenRes = res.json().await?;
 
@@ -401,7 +409,7 @@ fn parse_redirect(request_line: &str, state: &str) -> Result<Option<String>> {
 pub(crate) mod tests {
   use proton_utils::{
     rt,
-    test_http::{Call, FakeServer},
+    test_http::{Call, FakeServer, Response},
   };
   use serde_json::{Value, json};
   use tokio::{io::AsyncReadExt, net::TcpStream};
@@ -563,6 +571,21 @@ pub(crate) mod tests {
       let res = rt::block_on(refresh_ms_token(&Client::new(), "r"));
       let got = res.ok().map(|t| t.map(|t| t.access_token));
       assert_eq!(got.as_ref().map(|t| t.as_deref()), want, "{status} {body}");
+    }
+  }
+
+  #[test]
+  fn mc_token_retries_server_errors_once() {
+    for (status, calls) in [(503, 2), (429, 1)] {
+      let server = FakeServer::start();
+      let tries = std::sync::atomic::AtomicUsize::new(0);
+      server.route_fn("POST", &FakeServer::path(MC_TOKEN_URL), move |_| {
+        let first = tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+        Response::new(if first { status } else { 200 }, MC_RES)
+      });
+      let res = rt::block_on(get_minecraft_token(&Client::new(), "h", "x"));
+      assert_eq!(res.is_ok(), status == 503, "{status}");
+      assert_eq!(server.calls().len(), calls, "{status}");
     }
   }
 

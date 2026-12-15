@@ -819,3 +819,61 @@ fn settings_changed_elsewhere_reach_the_open_forms(cx: &mut TestAppContext) {
   });
   cx.update(|cx| assert!(!cx.settings().get(cx).minecraft.game_settings.use_custom));
 }
+
+#[gpui::test]
+fn refresh_buttons_renew_every_token(cx: &mut TestAppContext) {
+  use proton_utils::test_http::FakeServer;
+  let server = FakeServer::start();
+  server
+    .route(
+      "POST",
+      "/login.microsoftonline.com/consumers/oauth2/v2.0/token",
+      200,
+      r#"{"expires_in":3600,"access_token":"ms2","refresh_token":"r2"}"#,
+    )
+    .route(
+      "POST",
+      "/user.auth.xboxlive.com/user/authenticate",
+      200,
+      r#"{"NotAfter":"2099-01-01T00:00:00Z","Token":"xbl","DisplayClaims":{"xui":[{"uhs":"hash"}]}}"#,
+    )
+    .route(
+      "POST",
+      "/xsts.auth.xboxlive.com/xsts/authorize",
+      200,
+      r#"{"NotAfter":"2099-01-01T00:00:00Z","Token":"xsts","DisplayClaims":{"xui":[{"uhs":"hash"}]}}"#,
+    )
+    .route(
+      "POST",
+      "/api.minecraftservices.com/authentication/login_with_xbox",
+      200,
+      r#"{"access_token":"mc","expires_in":86400}"#,
+    )
+    .route(
+      "GET",
+      "/api.minecraftservices.com/minecraft/profile",
+      200,
+      profile_json(STEVE, |_| {}),
+    );
+  let handle = open(cx, SettingsTab::Accounts);
+  let ms_calls = |server: &FakeServer| {
+    let calls = server.calls().into_iter();
+    calls.filter(|c| c.path.starts_with("/login.")).count()
+  };
+
+  // the fixture tokens are valid until 2099, the button renews them anyway
+  act(cx, handle, |w, cx| w.click(format!("refresh-{STEVE}"), cx));
+  settle(cx, |_| {
+    ms_calls(&server) == 1 && api_calls(&server).len() == 2
+  });
+  settle(cx, |_| true);
+  assert_eq!(toasts(cx, handle), 1);
+  // the toast covers the header buttons until it hides
+  cx.executor().advance_clock(Duration::from_secs(10));
+  assert_eq!(toasts(cx, handle), 0);
+
+  act(cx, handle, |w, cx| w.click("refresh-accounts", cx));
+  settle(cx, |_| {
+    ms_calls(&server) == 3 && api_calls(&server).len() == 6
+  });
+}
