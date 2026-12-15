@@ -204,7 +204,7 @@ fn startup(cx: &mut App) {
   })
   .detach();
 
-  let accounts = cx.accounts().refresh_all();
+  let accounts = cx.accounts().refresh_all(false);
   cx.spawn(async move |cx| {
     if accounts.await.is_err() {
       cx.update(|cx| toast(Notification::error("Failed to refresh Accounts"), cx));

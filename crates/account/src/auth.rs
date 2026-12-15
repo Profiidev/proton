@@ -1,5 +1,5 @@
 use anyhow::Result;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use tracing::debug;
@@ -20,7 +20,7 @@ pub enum LoginStatus {
 #[derive(Serialize, Deserialize, Default, Debug, Clone)]
 pub struct AuthInfo {
   pub mc_token: String,
-  mc_token_expire: DateTime<Utc>,
+  pub(crate) mc_token_expire: DateTime<Utc>,
   user_hash: String,
   xbox_security_token: String,
   xbox_security_token_expire: DateTime<Utc>,
@@ -64,30 +64,42 @@ pub async fn ms_mc_login(client: &Client, on_step: impl Fn(LoginStatus)) -> Resu
   })
 }
 
-pub async fn refresh_mc_token(client: &Client, mut info: AuthInfo) -> Result<Option<AuthInfo>> {
+/// mc tokens this close to expiry are renewed, the game keeps its token for the whole session
+const MC_MARGIN: Duration = Duration::hours(1);
+
+impl AuthInfo {
+  pub(crate) fn mc_token_expired(&self) -> bool {
+    Utc::now() >= self.mc_token_expire
+  }
+}
+
+/// Renews the expired tokens of `info` in place (all of them with `force`), so the steps that
+/// finished are kept when a later one fails. `Ok(false)` when a new login is needed.
+pub async fn refresh_mc_token(client: &Client, info: &mut AuthInfo, force: bool) -> Result<bool> {
+  let valid = |expire: DateTime<Utc>| !force && Utc::now() < expire;
   debug!("Checking if mc token is valid");
-  if Utc::now() < info.mc_token_expire {
+  if valid(info.mc_token_expire - MC_MARGIN) {
     debug!("MC token valid. returning");
-    return Ok(Some(info));
+    return Ok(true);
   }
 
   'mc_token: {
     debug!("Checking if xbox security token is valid");
-    if Utc::now() < info.xbox_security_token_expire {
+    if valid(info.xbox_security_token_expire) {
       debug!("Xbox security token valid. returning");
       break 'mc_token;
     }
 
     'xbox_security_token: {
       debug!("Checking if xbox token is valid");
-      if Utc::now() < info.xbox_token_expire {
+      if valid(info.xbox_token_expire) {
         debug!("Xbox token valid. returning");
         break 'xbox_security_token;
       }
 
       'xbox_token: {
         debug!("Checking if ms token is valid");
-        if Utc::now() < info.ms_access_token_expire {
+        if valid(info.ms_access_token_expire) {
           debug!("MS token valid. returning");
           break 'xbox_token;
         }
@@ -95,7 +107,7 @@ pub async fn refresh_mc_token(client: &Client, mut info: AuthInfo) -> Result<Opt
         debug!("Trying to refresh ms token");
         let Some(res) = refresh_ms_token(client, &info.ms_refresh_token).await? else {
           debug!("Tokens expired new login needed");
-          return Ok(None);
+          return Ok(false);
         };
 
         info.ms_access_token = res.access_token;
@@ -123,12 +135,11 @@ pub async fn refresh_mc_token(client: &Client, mut info: AuthInfo) -> Result<Opt
   info.mc_token_expire = res.expires;
 
   debug!("Refresh complete");
-  Ok(Some(info))
+  Ok(true)
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
-  use chrono::Duration;
   use proton_utils::{rt, test_http::FakeServer};
 
   use super::*;
@@ -138,10 +149,11 @@ pub(crate) mod tests {
   const XBOX: &str = "POST user.auth.xboxlive.com/user/authenticate";
   const XSTS: &str = "POST xsts.auth.xboxlive.com/xsts/authorize";
   const MC: &str = "POST api.minecraftservices.com/authentication/login_with_xbox";
+  const MC_URL: &str = "https://api.minecraftservices.com/authentication/login_with_xbox";
 
   /// Auth with the tokens up to `valid` (mc, xsts, xbox, ms) still valid, the rest expired
   pub(crate) fn auth_info(valid: [bool; 4]) -> AuthInfo {
-    let at = |ok: bool| Utc::now() + Duration::hours(if ok { 1 } else { -1 });
+    let at = |ok: bool| Utc::now() + Duration::hours(if ok { 2 } else { -1 });
     AuthInfo {
       mc_token: "old-mc".into(),
       mc_token_expire: at(valid[0]),
@@ -170,9 +182,8 @@ pub(crate) mod tests {
     for (valid, want) in cases {
       let server = FakeServer::start();
       token_routes(&server);
-      let info = rt::block_on(refresh_mc_token(&Client::new(), auth_info(valid)))
-        .unwrap()
-        .unwrap();
+      let mut info = auth_info(valid);
+      assert!(rt::block_on(refresh_mc_token(&Client::new(), &mut info, false)).unwrap());
       assert_eq!(hit(&server.calls()), want, "{valid:?}");
       let fresh = if want.is_empty() { "old-mc" } else { "mc" };
       assert_eq!(info.mc_token, fresh, "{valid:?}");
@@ -184,9 +195,8 @@ pub(crate) mod tests {
   fn full_refresh_chains_the_new_tokens() {
     let server = FakeServer::start();
     token_routes(&server);
-    let info = rt::block_on(refresh_mc_token(&Client::new(), auth_info([false; 4])))
-      .unwrap()
-      .unwrap();
+    let mut info = auth_info([false; 4]);
+    assert!(rt::block_on(refresh_mc_token(&Client::new(), &mut info, false)).unwrap());
     let calls = server.calls();
     assert!(calls[0].body_str().contains("refresh_token=old-refresh"));
     // each step gets the token the previous one just returned
@@ -209,11 +219,8 @@ pub(crate) mod tests {
   fn partial_refresh_reuses_the_stored_tokens() {
     let server = FakeServer::start();
     token_routes(&server);
-    rt::block_on(refresh_mc_token(
-      &Client::new(),
-      auth_info([false, true, false, false]),
-    ))
-    .unwrap();
+    let mut info = auth_info([false, true, false, false]);
+    rt::block_on(refresh_mc_token(&Client::new(), &mut info, false)).unwrap();
     assert!(
       server.calls()[0]
         .body_str()
@@ -231,8 +238,9 @@ pub(crate) mod tests {
       400,
       r#"{"error":"invalid_grant"}"#,
     );
-    let res = rt::block_on(refresh_mc_token(&Client::new(), auth_info([false; 4]))).unwrap();
-    assert!(res.is_none());
+    let mut info = auth_info([false; 4]);
+    let res = rt::block_on(refresh_mc_token(&Client::new(), &mut info, false)).unwrap();
+    assert!(!res);
     assert_eq!(hit(&server.calls()), [MS]);
   }
 
@@ -254,11 +262,64 @@ pub(crate) mod tests {
         let server = FakeServer::start();
         token_routes(&server);
         server.route("POST", path, status, "");
-        let res = rt::block_on(refresh_mc_token(&Client::new(), auth_info([false; 4])));
+        let mut info = auth_info([false; 4]);
+        let res = rt::block_on(refresh_mc_token(&Client::new(), &mut info, false));
         assert!(res.is_err(), "{path} {status}");
+        let mut want = want.to_vec();
+        if status == 500 && path.contains("minecraftservices") {
+          // server errors of the mc step are retried once
+          want.push(MC);
+        }
         assert_eq!(hit(&server.calls()), want, "{path} {status}");
       }
     }
+  }
+
+  #[test]
+  fn a_failed_mc_step_keeps_the_renewed_tokens() {
+    let server = FakeServer::start();
+    token_routes(&server);
+    server.route("POST", &FakeServer::path(MC_URL), 504, "");
+    let mut info = auth_info([false; 4]);
+    assert!(rt::block_on(refresh_mc_token(&Client::new(), &mut info, false)).is_err());
+    assert_eq!(
+      (
+        info.ms_refresh_token.as_str(),
+        info.xbox_token.as_str(),
+        info.xbox_security_token.as_str(),
+        info.mc_token.as_str(),
+      ),
+      ("r2", "xbl", "xsts", "old-mc")
+    );
+    assert!(info.mc_token_expired());
+
+    // the next try only redoes the mc step
+    let server = FakeServer::start();
+    token_routes(&server);
+    assert!(rt::block_on(refresh_mc_token(&Client::new(), &mut info, false)).unwrap());
+    assert_eq!(hit(&server.calls()), [MC]);
+    assert_eq!(info.mc_token, "mc");
+  }
+
+  #[test]
+  fn force_renews_every_valid_token() {
+    let server = FakeServer::start();
+    token_routes(&server);
+    let mut info = auth_info([true; 4]);
+    assert!(rt::block_on(refresh_mc_token(&Client::new(), &mut info, true)).unwrap());
+    assert_eq!(hit(&server.calls()), [MS, XBOX, XSTS, MC]);
+    assert_eq!(info.mc_token, "mc");
+  }
+
+  #[test]
+  fn mc_token_close_to_expiry_is_renewed() {
+    let server = FakeServer::start();
+    token_routes(&server);
+    let mut info = auth_info([true; 4]);
+    info.mc_token_expire = Utc::now() + Duration::minutes(30);
+    assert!(!info.mc_token_expired());
+    assert!(rt::block_on(refresh_mc_token(&Client::new(), &mut info, false)).unwrap());
+    assert_eq!(hit(&server.calls()), [MC]);
   }
 
   #[test]

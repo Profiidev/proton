@@ -89,10 +89,26 @@ impl AccountsHandle {
     self.send(AccountMsg::Active(store.active_id()));
   }
 
-  pub async fn refresh_all(&self) -> Result<()> {
+  /// Refreshes every account, all tokens with `force`
+  pub async fn refresh_all(&self, force: bool) -> Result<()> {
     let mut store = self.store.lock().await;
     let res = store
-      .refresh_all()
+      .refresh_all(force)
+      .await
+      .check_online_state(&self.offline)
+      .await;
+    self.publish(&store);
+    res
+  }
+
+  /// Renews every token of `id` (of all accounts when `None`) and reloads the profiles
+  pub async fn refresh(&self, id: Option<&str>) -> Result<()> {
+    let Some(id) = id else {
+      return self.refresh_all(true).await;
+    };
+    let mut store = self.store.lock().await;
+    let res = store
+      .refresh_account(id)
       .await
       .check_online_state(&self.offline)
       .await;
@@ -114,14 +130,21 @@ impl AccountsHandle {
     res
   }
 
-  /// Refreshes the token of `account` (the active one when `None`; errors only logged, the old
-  /// token may still work) and returns what the game needs. `None` when it is not logged in.
+  /// Refreshes the token of `account` (the active one when `None`) and returns what the game
+  /// needs, with `refresh_error` set when that failed and the old token has expired. `None` when
+  /// it is not logged in.
   pub async fn launch_info(&self, account: Option<&str>) -> Option<LaunchInfo> {
     let mut store = self.store.lock().await;
     let id = account.unwrap_or(store.active()).to_string();
-    let _ = store.refresh_auth(&id).await.log_err();
+    let res = store.refresh_auth(&id).await.log_err();
     self.publish(&store);
-    store.launch_info(&id)
+    let mut info = store.launch_info(&id)?;
+    if let Err(e) = res
+      && store.mc_token_expired(&id)
+    {
+      info.refresh_error = Some(e.to_string());
+    }
+    Some(info)
   }
 
   /// Starts the browser login on the tokio runtime. Abort the returned task or call
@@ -342,11 +365,33 @@ mod tests {
     );
     seed_account([false, true, true, true]);
     let (handle, _) = handle();
-    assert_eq!(
-      rt::block_on(handle.launch_info(None)).unwrap().access_token,
-      "old-mc"
+    let info = rt::block_on(handle.launch_info(None)).unwrap();
+    assert_eq!(info.access_token, "old-mc");
+    assert!(info.refresh_error.is_some(), "the old token has expired");
+    // one retry of the server error
+    assert_eq!(server.calls().len(), 2);
+  }
+
+  #[test]
+  fn launch_info_keeps_quiet_when_the_old_token_still_works() {
+    init_dirs();
+    let server = FakeServer::start();
+    server.route(
+      "POST",
+      "/api.minecraftservices.com/authentication/login_with_xbox",
+      503,
+      "",
     );
-    assert_eq!(server.calls().len(), 1);
+    let mut store = AccountStore::new().unwrap();
+    let mut auth = auth_info([true; 4]);
+    // inside the renew margin, but not expired
+    auth.mc_token_expire = chrono::Utc::now() + chrono::Duration::minutes(30);
+    store.add_account(auth, profile("A")).unwrap();
+    let (handle, _) = handle();
+    let info = rt::block_on(handle.launch_info(None)).unwrap();
+    assert_eq!(info.access_token, "old-mc");
+    assert!(info.refresh_error.is_none());
+    assert_eq!(server.calls().len(), 2);
   }
 
   #[test]
@@ -371,7 +416,7 @@ mod tests {
     server.route("GET", PROFILE_PATH, 200, profile_json("Fresh"));
     seed_account([true; 4]);
     let (handle, rx) = handle();
-    rt::block_on(handle.refresh_all()).unwrap();
+    rt::block_on(handle.refresh_all(false)).unwrap();
     assert_eq!(
       name_of(&rx.drain().collect::<Vec<_>>()).as_deref(),
       Some("Fresh")

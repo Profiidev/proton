@@ -79,7 +79,12 @@ impl Accounts {
     self.active.read(cx).as_ref()
   }
 
-  service_fn!(refresh_all() -> (), |h| h.refresh_all());
+  service_fn!(
+    /// Refreshes every account, all tokens with `force`
+    refresh_all(force: bool) -> (), |h| h.refresh_all(force));
+  service_fn!(
+    /// Renews every token of `id` (of all accounts when `None`) and reloads the profiles
+    refresh(id: Option<AccountId>) -> (), |h| h.refresh(id.as_deref()));
   service_fn!(remove(id: AccountId) -> (), |h| h.remove(&id));
   service_fn!(set_active(id: AccountId) -> (), |h| h.set_active(&id));
   service_fn!(remove_skin(id: String) -> (), |h| h.remove_skin(&id));

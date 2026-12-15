@@ -1,4 +1,4 @@
-//! `/settings/accounts`: list, browser login, select, remove
+//! `/settings/accounts`: list, browser login, select, refresh, remove
 
 use gpui_kit::{
   AnyElement, Context, ElementId, FontWeight, IntoElement, ParentElement, Render, SharedString,
@@ -13,7 +13,7 @@ use gpui_kit::{
   prelude::FluentBuilder,
   px,
 };
-use proton_account::{AccountsExt, LoginState, auth::LoginStatus};
+use proton_account::{AccountId, AccountsExt, LoginState, auth::LoginStatus};
 use proton_components::widgets::{account::AccountImage, form::open_destroy_dialog};
 
 use super::{heading, offline_guard, page, ring_card, textures, toast};
@@ -25,6 +25,8 @@ pub struct AccountsPage {
   adding: bool,
   /// the login toast's Cancel was pressed, no result toast then
   cancelled: bool,
+  /// a token refresh is running, `Some(None)` for all accounts
+  refreshing: Option<Option<AccountId>>,
   _subs: [Subscription; 3],
 }
 
@@ -53,6 +55,7 @@ impl AccountsPage {
     Self {
       adding: false,
       cancelled: false,
+      refreshing: None,
       _subs: subs,
     }
   }
@@ -108,6 +111,44 @@ impl AccountsPage {
             Err(e) => {
               tracing::error!("Login failed: {e:#}");
               toast(window, cx, NotificationType::Error, "Failed to add Account")
+            }
+          }
+        })
+        .ok();
+    })
+    .detach();
+  }
+
+  /// Renews every token of `id` (of all accounts when `None`) and reloads the profiles
+  fn refresh(&mut self, id: Option<AccountId>, window: &mut Window, cx: &mut Context<Self>) {
+    if self.refreshing.is_some() || offline_guard("refresh Accounts", window, cx) {
+      return;
+    }
+    let task = cx.accounts().refresh(id.clone());
+    let what = if id.is_some() { "Account" } else { "Accounts" };
+    self.refreshing = Some(id);
+    cx.notify();
+    cx.spawn_in(window, async move |this, cx| {
+      let res = task.await;
+      this
+        .update_in(cx, |this, window, cx| {
+          this.refreshing = None;
+          cx.notify();
+          match res {
+            Ok(()) => toast(
+              window,
+              cx,
+              NotificationType::Success,
+              format!("Successfully refreshed {what}"),
+            ),
+            Err(e) => {
+              tracing::error!("Refresh failed: {e:#}");
+              toast(
+                window,
+                cx,
+                NotificationType::Error,
+                format!("Failed to refresh {what}"),
+              )
             }
           }
         })
@@ -178,6 +219,16 @@ impl Render for AccountsPage {
         cx,
       ))
       .child(
+        Button::new("refresh-accounts")
+          .cursor_pointer()
+          .outline()
+          .label("Refresh all")
+          .icon(IconName::RefreshCw)
+          .loading(self.refreshing == Some(None))
+          .disabled(self.refreshing.is_some() || list.is_empty())
+          .on_click(cx.listener(|this, _, window, cx| this.refresh(None, window, cx))),
+      )
+      .child(
         Button::new("add-account")
           .cursor_pointer()
           .primary()
@@ -244,6 +295,19 @@ impl Render for AccountsPage {
             .into_any_element()
         })
       };
+      let refresh = info.as_ref().map(|_| {
+        let id = id.clone();
+        Button::new(ElementId::Name(format!("refresh-{id}").into()))
+          .cursor_pointer()
+          .ghost()
+          .icon(IconName::RefreshCw)
+          .tooltip("Refresh login")
+          .loading(self.refreshing.as_ref() == Some(&Some(id.clone())))
+          .disabled(self.refreshing.is_some())
+          .on_click(
+            cx.listener(move |this, _, window, cx| this.refresh(Some(id.clone()), window, cx)),
+          )
+      });
       let remove_id = id.clone();
       let remove_name = name.clone();
       children.push(
@@ -278,6 +342,7 @@ impl Render for AccountsPage {
               ),
           )
           .children(action)
+          .children(refresh)
           .child(
             Button::new(ElementId::Name(format!("remove-{id}").into()))
               .cursor_pointer()
