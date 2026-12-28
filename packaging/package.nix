@@ -80,7 +80,7 @@ rustPlatform.buildRustPackage {
 
   src = ./..;
 
-  cargoHash = "sha256-ejbleA/LsvCps5bR3X9ytp1wCcZypFLj8ziYP4jz5kQ=";
+  cargoHash = "sha256-808edDn/KX5eCmlFp4QiuPnoN+z9baXlrbsIW5Bhp/I=";
 
   cargoBuildFlags = [
     "--package"
